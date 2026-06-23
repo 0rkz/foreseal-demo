@@ -1,0 +1,38 @@
+{
+  "name": "@foreseal/demo",
+  "version": "0.1.0",
+  "description": "Watch Foreseal verify-before-act: an AI agent ACTs on genuine bytes and REFUSEs four tamper/forgery attacks — runs locally in ~1s, no real USDC, no signup, no API key.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "foreseal-demo": "dist/cli.cjs"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "x402",
+    "eip-712",
+    "ai-agents",
+    "verify-before-act",
+    "foreseal",
+    "attestation",
+    "mcp",
+    "usdc",
+    "provenance"
+  ],
+  "homepage": "https://payperbyte.io/foreseal",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0rkz/foreseal-demo.git"
+  },
+  "bugs": {
+    "url": "https://github.com/0rkz/foreseal-demo/issues"
+  },
+  "author": "0rkz (https://github.com/0rkz)"
+}
