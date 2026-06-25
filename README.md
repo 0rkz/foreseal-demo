@@ -21,15 +21,15 @@ E  rewritten domain (chainId 1) ................. REFUSE ❌  consensus-domain p
 F  binary (non-UTF-8) payload ................... ACT ✅   bytes survive verbatim, hash matches
 ```
 
-> **This demo is an illustrative policy wrapper — not the SDK's decision.** The
-> ACT/REFUSE you watch above also refuses on an *expired* receipt and on a
-> *forked wire domain* (scenario E) as demo policy. The shipped Kit decision
+> **This demo matches the shipped SDK decision on every security leg.** The
+> ACT/REFUSE you watch above is **hash + signer (recovered under the net-pinned
+> domain) + refusal of a forked wire domain** (scenario E) — and the shipped Kit
 > ([`@payperbyte/sdk`](https://www.npmjs.com/package/@payperbyte/sdk) `verify()` /
-> `verifyFromGatewayResponse`) is **hash + signer recovered under the net-pinned
-> domain** — there, expiry and the receipt's wire domain are advisory (a rewritten
-> wire domain is harmless because recovery uses the trusted domain, so scenario E
-> would ACT under the SDK). Integrate against the SDK decision shown below, not
-> this demo's stricter policy.
+> `verifyFromGatewayResponse`, ≥ 0.1.5) makes the **same** decision, including the
+> consensus-domain refusal. The ONE difference is *expiry*: this demo REFUSEs an
+> expired receipt, while the SDK treats `expired` as **advisory** (`verdict.expired`,
+> for the caller to gate on — provenance is immutable). Integrate against the SDK
+> decision shown below.
 
 ## What this proves
 
@@ -38,9 +38,10 @@ named publisher attested, **before** it acts on them. Foreseal does that with an
 EIP-712 `PayloadAttestation`: the buyer recomputes the keccak256 hash of the
 bytes it actually received and recovers the signer — so it can prove **who**
 produced the bytes and that **nothing changed in transit**. If the hash doesn't
-match or the signer isn't the attester you trust, it refuses. (This demo
-*additionally* refuses on an expired receipt or a forked wire domain — that's the
-demo's stricter policy, not the SDK decision; see the note above.)
+match, the signer isn't the attester you trust, or the receipt asserts a forked
+domain, it refuses — and the shipped SDK makes the same decision. (This demo
+*additionally* refuses an expired receipt; the SDK treats expiry as advisory — see
+the note above.)
 
 > **Two sides of one receipt.** The **Gate**
 > ([`@foreseal/gate`](https://www.npmjs.com/package/@foreseal/gate), on npm; also
@@ -91,10 +92,10 @@ if (verdict.verified) {
 }
 ```
 
-`verifyFromGatewayResponse` is the **full hash + signer-identity decision** (the
-SDK decision; recovery is under the net-pinned domain, so the receipt's wire
-domain can't fork it). The demo above wraps this same hash+signer check with
-stricter expiry + wire-domain policy — see the note up top. (The lower-level
+`verifyFromGatewayResponse` is the **full decision**: hash + signer recovered under
+the net-pinned domain **and** a refusal if the receipt asserts a forked consensus
+domain (≥ 0.1.5) — the exact decision the demo above shows, minus the demo's
+expiry refusal (the SDK surfaces `verdict.expired` as advisory). (The lower-level
 `verifyPayload(bytes, expectedHash)` does the hash leg **only**; it does not
 recover or check the signer, so prefer the gateway helper whenever you have the
 response body + the `X-BYTE-Attestation` header.)

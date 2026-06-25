@@ -44468,7 +44468,7 @@ Seller (Gate) attester address buyers trust: ${trustedAttester}`));
   console.log(green("\n\u2713 verify-before-act demo complete \u2014 every attack ended in REFUSE; only intact, trusted bytes were ACTed on.\n"));
   console.log(
     dim(
-      "Note: the ACT/REFUSE above is THIS DEMO'S illustrative policy (hash+signer + expiry +\nconsensus-domain pin) \u2014 NOT the SDK's decision. The shipped @payperbyte/sdk decision\n(verify / verifyFromGatewayResponse) is hash+signer recovered under the net-pinned domain;\nexpiry and the receipt's wire domain are advisory there. Integrate against the SDK README.\n"
+      "Note: the ACT/REFUSE above matches the shipped @payperbyte/sdk decision\n(verify / verifyFromGatewayResponse: hash + signer under the net-pinned domain +\nconsensus-domain refusal \u2014 scenario E) on every leg EXCEPT expiry: this demo REFUSEs an\nexpired receipt, while the SDK treats `expired` as advisory (verdict.expired) for the\ncaller to gate on. Integrate against the SDK README.\n"
     )
   );
   handler.stop();
