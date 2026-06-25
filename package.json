@@ -1,6 +1,6 @@
 {
   "name": "@foreseal/demo",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Watch Foreseal verify-before-act: an AI agent ACTs on genuine bytes and REFUSEs four tamper/forgery attacks — runs locally in ~1s, no real USDC, no signup, no API key.",
   "license": "MIT",
   "type": "module",
