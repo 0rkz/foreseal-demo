@@ -41721,7 +41721,7 @@ var init_chunk_KKZBRP7D = __esm({
     MAX_ICON_URL_LEN = 2048;
     CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
     PRINTABLE_ASCII_REGEX2 = /^[\x20-\x7e]+$/;
-    UNICODE_CONTROL_REGEX = new RegExp("\\p{Cc}", "u");
+    UNICODE_CONTROL_REGEX = /\p{Cc}/u;
     LOOPBACK_HOSTNAMES = /* @__PURE__ */ new Set([
       "localhost",
       "localhost.localdomain",
@@ -43760,6 +43760,14 @@ var TrustEngine = class {
   producer;
   sink;
   memorySink;
+  /** Pinned upstream origin (scheme://host:port). The fulfill-time same-origin
+   *  check refuses to fetch — or attest — anything off this origin. */
+  upstreamOrigin;
+  /** Pinned upstream path prefix (no trailing slash; "" = bare host). The
+   *  fulfill-time check refuses any buyer path that escapes this prefix (e.g.
+   *  `/../admin`), so the receipt can only ever cover the configured endpoint
+   *  subtree — never an adjacent path on the same trusted host. */
+  upstreamBasePath;
   constructor(raw) {
     const caip2 = resolveNetwork(raw.network);
     const net = networkInfo(caip2);
@@ -43769,6 +43777,9 @@ var TrustEngine = class {
         `[x402-middleware] no USDC address for network ${caip2} \u2014 pass usdcAddress explicitly`
       );
     }
+    const upstreamUrl = assertHttpUpstream(raw.upstream);
+    this.upstreamOrigin = upstreamUrl.origin;
+    this.upstreamBasePath = upstreamUrl.pathname.replace(/\/+$/, "");
     const tier = raw.attestation ?? "delivery";
     this.cfg = {
       upstream: raw.upstream,
@@ -43840,22 +43851,79 @@ var TrustEngine = class {
     const started = Date.now();
     let status = 502;
     let contentType = "application/json";
+    let target;
+    try {
+      target = new URL(url);
+    } catch {
+      return this.finish(
+        started,
+        502,
+        encodeJson({ error: "invalid_upstream_url", detail: url }),
+        "application/json",
+        false,
+        null
+      );
+    }
+    if (target.origin !== this.upstreamOrigin) {
+      return this.finish(
+        started,
+        502,
+        encodeJson({
+          error: "upstream_origin_mismatch",
+          detail: `refusing to fetch ${target.origin}; pinned to ${this.upstreamOrigin}`
+        }),
+        "application/json",
+        false,
+        null
+      );
+    }
+    if (this.upstreamBasePath !== "" && target.pathname !== this.upstreamBasePath && !target.pathname.startsWith(this.upstreamBasePath + "/")) {
+      return this.finish(
+        started,
+        502,
+        encodeJson({
+          error: "upstream_path_escape",
+          detail: `refusing to fetch ${target.pathname}; pinned under ${this.upstreamBasePath}`
+        }),
+        "application/json",
+        false,
+        null
+      );
+    }
     try {
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(),
         this.cfg.upstreamTimeoutMs
       );
-      const upstream = await fetch(url, {
+      const upstream = await fetch(target, {
         method: this.cfg.method,
         headers: opts.headers,
         body: this.cfg.method === "POST" ? opts.body ?? "" : void 0,
-        signal: controller.signal
+        signal: controller.signal,
+        // SSRF guard (3/3): never auto-follow redirects. A compromised or
+        // input-reflecting upstream could 30x the server-side fetch into the
+        // cloud-metadata endpoint or an internal host — and following it would
+        // also attest bytes from an unpinned origin. Treat redirects as failure.
+        redirect: "manual"
       });
       clearTimeout(timer);
+      if (upstream.type === "opaqueredirect" || REDIRECT_STATUSES.has(upstream.status)) {
+        return this.finish(
+          started,
+          502,
+          encodeJson({
+            error: "upstream_redirect_blocked",
+            detail: `upstream attempted a ${upstream.status || "redirect"}; refusing to follow (SSRF guard)`
+          }),
+          "application/json",
+          false,
+          null
+        );
+      }
       const bodyBytes = new Uint8Array(await upstream.arrayBuffer());
       contentType = upstream.headers.get("content-type") ?? "application/json";
-      if (!upstream.ok) {
+      if (upstream.status !== 200) {
         status = upstream.status;
         return this.finish(started, status, bodyBytes, contentType, false, null);
       }
@@ -43935,6 +44003,23 @@ function joinUrl(base, pathAndQuery) {
   const p = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
   return `${b}${p}`;
 }
+var REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
+function assertHttpUpstream(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(
+      `[x402-middleware] invalid upstream URL: ${JSON.stringify(raw)}`
+    );
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(
+      `[x402-middleware] upstream must be http(s), got ${u.protocol} \u2014 ${raw}`
+    );
+  }
+  return u;
+}
 function encodeJson(value) {
   return new TextEncoder().encode(JSON.stringify(value));
 }
@@ -43992,6 +44077,18 @@ function assertSupportedKinds(server, accepts) {
       `facilitator supported-kinds mismatch \u2014 paid route has no matching settlement kind: ${missing.join("; ")}`
     );
   }
+}
+function onPaymentGateNext(err, res, onVerified) {
+  if (err) {
+    if (!res.headersSent) {
+      res.status(503).json({
+        error: "payment_unavailable",
+        detail: "payment could not be verified for this request \u2014 failing closed."
+      });
+    }
+    return;
+  }
+  onVerified();
 }
 function trustMiddleware(cfg) {
   const engine = new TrustEngine(cfg);
@@ -44068,6 +44165,16 @@ function trustMiddleware(cfg) {
   }
   void setupWithRetry();
   const baseHandler = (async (req, res, next) => {
+    if (req.method === "HEAD") {
+      if (!res.headersSent) {
+        res.setHeader("Allow", engine.cfg.method);
+        res.status(405).json({
+          error: "method_not_allowed",
+          detail: `HEAD is not supported on this paid route \u2014 it would leak a signed receipt without payment. Use a paid ${engine.cfg.method}.`
+        });
+      }
+      return;
+    }
     if (req.method !== engine.cfg.method) return next();
     if (!activePaymentMiddleware) {
       res.status(503).json({
@@ -44076,25 +44183,20 @@ function trustMiddleware(cfg) {
       });
       return;
     }
-    activePaymentMiddleware(req, res, (err) => {
-      if (err) {
-        if (!res.headersSent) {
-          res.status(503).json({
-            error: "payment_unavailable",
-            detail: "payment could not be verified for this request \u2014 failing closed."
-          });
-        }
-        return;
-      }
-      void fulfillAndRespond(engine, req, res).catch((e) => {
-        if (!res.headersSent) {
-          res.status(502).json({
-            error: "fulfillment_failed",
-            detail: e instanceof Error ? e.message : String(e)
-          });
-        }
-      });
-    });
+    activePaymentMiddleware(
+      req,
+      res,
+      (err) => onPaymentGateNext(err, res, () => {
+        void fulfillAndRespond(engine, req, res).catch((e) => {
+          if (!res.headersSent) {
+            res.status(502).json({
+              error: "fulfillment_failed",
+              detail: e instanceof Error ? e.message : String(e)
+            });
+          }
+        });
+      })
+    );
   });
   const handler = baseHandler;
   handler.engine = engine;
@@ -44128,7 +44230,7 @@ async function fulfillAndRespond(engine, req, res) {
   const body = engine.cfg.method === "POST" && req.body !== void 0 ? JSON.stringify(req.body) : void 0;
   const result = await engine.fulfill({ pathAndQuery, body, headers });
   res.status(result.status).type(result.contentType);
-  if (result.receipt) {
+  if (result.status === 200 && result.receipt) {
     res.setHeader("X-BYTE-Attestation", JSON.stringify(result.receipt));
   }
   res.send(Buffer.from(result.bodyBytes));
@@ -44146,7 +44248,7 @@ function describeDomain(domain) {
 function toBytes3(received) {
   return typeof received === "string" ? new TextEncoder().encode(received) : received;
 }
-async function verifyReceipt(receivedBody, receipt) {
+async function verifyReceipt(receivedBody, receipt, expectedAttester) {
   const recomputedHash = keccak256(toBytes3(receivedBody)).toLowerCase();
   if (!receipt || typeof receipt.payloadHash !== "string" || typeof receipt.publisher !== "string" || typeof receipt.signature !== "string" || receipt.payloadLength == null || receipt.deadline == null) {
     return {
@@ -44182,19 +44284,25 @@ async function verifyReceipt(receivedBody, receipt) {
   } catch {
     signerMatch = false;
   }
-  const verified = hashMatch && signerMatch && !expired && !domainMismatch;
+  const attesterMatch = expectedAttester == null ? void 0 : recoveredSigner?.toLowerCase() === expectedAttester.toLowerCase();
+  const verified = hashMatch && signerMatch && !expired && !domainMismatch && attesterMatch !== false;
   return {
     verified,
     recomputedHash,
     hashMatch,
     recoveredSigner,
     signerMatch,
+    attesterMatch,
     expired,
-    reason: verified ? "bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain \u2014 safe to act (now assert the signer is the attester you trust)" : domainMismatch ? `receipt domain is not the consensus BYTE Library domain (got ${describeDomain(receipt.domain)}; expected chainId ${canonical.chainId} / ${canonical.verifyingContract}) \u2014 refusing to verify under a forked domain` : !hashMatch ? "HASH MISMATCH \u2014 received bytes are NOT what was attested; do not act" : !signerMatch ? "signature did not recover to the receipt's publisher under the consensus domain; do not act" : "receipt deadline has passed (expired); re-fetch before acting"
+    reason: verified ? `bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain \u2014 ${expectedAttester != null ? "and the signer is the expected attester; safe to act" : "no expectedAttester was pinned, so assert the recovered signer is an attester you trust before acting"}` : domainMismatch ? `receipt domain is not the consensus BYTE Library domain (got ${describeDomain(receipt.domain)}; expected chainId ${canonical.chainId} / ${canonical.verifyingContract}) \u2014 refusing to verify under a forked domain` : !hashMatch ? "HASH MISMATCH \u2014 received bytes are NOT what was attested; do not act" : !signerMatch ? "signature did not recover to the receipt's publisher under the consensus domain; do not act" : expired ? "receipt deadline has passed (expired); re-fetch before acting" : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) \u2014 do not act`
   };
 }
 function parseReceiptHeader(headerValue) {
-  return JSON.parse(headerValue);
+  try {
+    return JSON.parse(headerValue);
+  } catch {
+    return null;
+  }
 }
 
 // examples/verify-before-act-demo.ts
@@ -44358,6 +44466,11 @@ Seller (Gate) attester address buyers trust: ${trustedAttester}`));
   console.log(dim(`  bytes survived proxy verbatim? ${intact}  (receipt hash = keccak256(raw)? ${binReceipt.payloadHash.toLowerCase() === keccak256(raw).toLowerCase()})`));
   await decide("   \u2192 buyer verifies the raw bytes", binReceived, binReceipt, trustedAttester);
   console.log(green("\n\u2713 verify-before-act demo complete \u2014 every attack ended in REFUSE; only intact, trusted bytes were ACTed on.\n"));
+  console.log(
+    dim(
+      "Note: the ACT/REFUSE above is THIS DEMO'S illustrative policy (hash+signer + expiry +\nconsensus-domain pin) \u2014 NOT the SDK's decision. The shipped @payperbyte/sdk decision\n(verify / verifyFromGatewayResponse) is hash+signer recovered under the net-pinned domain;\nexpiry and the receipt's wire domain are advisory there. Integrate against the SDK README.\n"
+    )
+  );
   handler.stop();
   binHandler.stop();
   up.close();
@@ -44371,3 +44484,319 @@ main().catch((e) => {
   console.error(red("demo failed:"), e);
   process.exit(1);
 });
+/*! Bundled license information:
+
+depd/index.js:
+  (*!
+   * depd
+   * Copyright(c) 2014-2018 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+bytes/index.js:
+  (*!
+   * bytes
+   * Copyright(c) 2012-2014 TJ Holowaychuk
+   * Copyright(c) 2015 Jed Watson
+   * MIT Licensed
+   *)
+
+content-type/index.js:
+  (*!
+   * content-type
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+statuses/index.js:
+  (*!
+   * statuses
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+toidentifier/index.js:
+  (*!
+   * toidentifier
+   * Copyright(c) 2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+http-errors/index.js:
+  (*!
+   * http-errors
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+destroy/index.js:
+  (*!
+   * destroy
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2015-2022 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+unpipe/index.js:
+  (*!
+   * unpipe
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+raw-body/index.js:
+  (*!
+   * raw-body
+   * Copyright(c) 2013-2014 Jonathan Ong
+   * Copyright(c) 2014-2022 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+ee-first/index.js:
+  (*!
+   * ee-first
+   * Copyright(c) 2014 Jonathan Ong
+   * MIT Licensed
+   *)
+
+on-finished/index.js:
+  (*!
+   * on-finished
+   * Copyright(c) 2013 Jonathan Ong
+   * Copyright(c) 2014 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+body-parser/lib/read.js:
+body-parser/lib/types/raw.js:
+body-parser/lib/types/text.js:
+body-parser/index.js:
+  (*!
+   * body-parser
+   * Copyright(c) 2014-2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+media-typer/index.js:
+  (*!
+   * media-typer
+   * Copyright(c) 2014 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+mime-db/index.js:
+  (*!
+   * mime-db
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2015-2022 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+mime-types/index.js:
+  (*!
+   * mime-types
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+type-is/index.js:
+  (*!
+   * type-is
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2014-2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+body-parser/lib/types/json.js:
+body-parser/lib/types/urlencoded.js:
+  (*!
+   * body-parser
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2014-2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+merge-descriptors/index.js:
+  (*!
+   * merge-descriptors
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+encodeurl/index.js:
+  (*!
+   * encodeurl
+   * Copyright(c) 2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+escape-html/index.js:
+  (*!
+   * escape-html
+   * Copyright(c) 2012-2013 TJ Holowaychuk
+   * Copyright(c) 2015 Andreas Lubbe
+   * Copyright(c) 2015 Tiancheng "Timothy" Gu
+   * MIT Licensed
+   *)
+
+parseurl/index.js:
+  (*!
+   * parseurl
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2014-2017 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+finalhandler/index.js:
+  (*!
+   * finalhandler
+   * Copyright(c) 2014-2022 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+express/lib/router/layer.js:
+express/lib/router/route.js:
+express/lib/router/index.js:
+express/lib/middleware/init.js:
+express/lib/middleware/query.js:
+express/lib/view.js:
+express/lib/application.js:
+express/lib/request.js:
+express/lib/express.js:
+express/index.js:
+  (*!
+   * express
+   * Copyright(c) 2009-2013 TJ Holowaychuk
+   * Copyright(c) 2013 Roman Shtylman
+   * Copyright(c) 2014-2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+methods/index.js:
+  (*!
+   * methods
+   * Copyright(c) 2013-2014 TJ Holowaychuk
+   * Copyright(c) 2015-2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+safe-buffer/index.js:
+  (*! safe-buffer. MIT License. Feross Aboukhadijeh <https://feross.org/opensource> *)
+
+content-disposition/index.js:
+  (*!
+   * content-disposition
+   * Copyright(c) 2014-2017 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+etag/index.js:
+  (*!
+   * etag
+   * Copyright(c) 2014-2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+fresh/index.js:
+  (*!
+   * fresh
+   * Copyright(c) 2012 TJ Holowaychuk
+   * Copyright(c) 2016-2017 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+range-parser/index.js:
+  (*!
+   * range-parser
+   * Copyright(c) 2012-2014 TJ Holowaychuk
+   * Copyright(c) 2015-2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+send/index.js:
+  (*!
+   * send
+   * Copyright(c) 2012 TJ Holowaychuk
+   * Copyright(c) 2014-2022 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+forwarded/index.js:
+  (*!
+   * forwarded
+   * Copyright(c) 2014-2017 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+proxy-addr/index.js:
+  (*!
+   * proxy-addr
+   * Copyright(c) 2014-2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+express/lib/utils.js:
+express/lib/response.js:
+  (*!
+   * express
+   * Copyright(c) 2009-2013 TJ Holowaychuk
+   * Copyright(c) 2014-2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+negotiator/index.js:
+  (*!
+   * negotiator
+   * Copyright(c) 2012 Federico Romero
+   * Copyright(c) 2012-2014 Isaac Z. Schlueter
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+accepts/index.js:
+  (*!
+   * accepts
+   * Copyright(c) 2014 Jonathan Ong
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+cookie/index.js:
+  (*!
+   * cookie
+   * Copyright(c) 2012-2014 Roman Shtylman
+   * Copyright(c) 2015 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+vary/index.js:
+  (*!
+   * vary
+   * Copyright(c) 2014-2017 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+serve-static/index.js:
+  (*!
+   * serve-static
+   * Copyright(c) 2010 Sencha Inc.
+   * Copyright(c) 2011 TJ Holowaychuk
+   * Copyright(c) 2014-2016 Douglas Christopher Wilson
+   * MIT Licensed
+   *)
+
+@noble/hashes/esm/utils.js:
+  (*! noble-hashes - MIT License (c) 2022 Paul Miller (paulmillr.com) *)
+
+@noble/curves/esm/abstract/utils.js:
+@noble/curves/esm/abstract/modular.js:
+@noble/curves/esm/abstract/curve.js:
+@noble/curves/esm/abstract/weierstrass.js:
+@noble/curves/esm/_shortw_utils.js:
+@noble/curves/esm/secp256k1.js:
+  (*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) *)
+*/

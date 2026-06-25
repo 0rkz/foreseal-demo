@@ -21,6 +21,16 @@ E  rewritten domain (chainId 1) ................. REFUSE ❌  consensus-domain p
 F  binary (non-UTF-8) payload ................... ACT ✅   bytes survive verbatim, hash matches
 ```
 
+> **This demo is an illustrative policy wrapper — not the SDK's decision.** The
+> ACT/REFUSE you watch above also refuses on an *expired* receipt and on a
+> *forked wire domain* (scenario E) as demo policy. The shipped Kit decision
+> ([`@payperbyte/sdk`](https://www.npmjs.com/package/@payperbyte/sdk) `verify()` /
+> `verifyFromGatewayResponse`) is **hash + signer recovered under the net-pinned
+> domain** — there, expiry and the receipt's wire domain are advisory (a rewritten
+> wire domain is harmless because recovery uses the trusted domain, so scenario E
+> would ACT under the SDK). Integrate against the SDK decision shown below, not
+> this demo's stricter policy.
+
 ## What this proves
 
 An agent that spends money must prove the bytes it received are *exactly* what a
@@ -28,43 +38,66 @@ named publisher attested, **before** it acts on them. Foreseal does that with an
 EIP-712 `PayloadAttestation`: the buyer recomputes the keccak256 hash of the
 bytes it actually received and recovers the signer — so it can prove **who**
 produced the bytes and that **nothing changed in transit**. If the hash doesn't
-match, or the signer isn't the attester you trust, or the signing domain was
-forked — it refuses.
+match or the signer isn't the attester you trust, it refuses. (This demo
+*additionally* refuses on an expired receipt or a forked wire domain — that's the
+demo's stricter policy, not the SDK decision; see the note above.)
 
-> **Two sides of one receipt.** The **Gate** (bundled into this demo; a
-> standalone package is not yet released) stamps a receipt over the exact bytes
-> you paid for. The **Kit** ([`@payperbyte/sdk`](https://www.npmjs.com/package/@payperbyte/sdk),
-> on npm) lets the agent verify that receipt before it acts on a single byte.
-> This demo runs both sides locally.
+> **Two sides of one receipt.** The **Gate**
+> ([`@foreseal/gate`](https://www.npmjs.com/package/@foreseal/gate), on npm; also
+> bundled into this demo) stamps a receipt over the exact bytes you paid for. The
+> **Kit** ([`@payperbyte/sdk`](https://www.npmjs.com/package/@payperbyte/sdk), on
+> npm) lets the agent verify that receipt before it acts on a single byte. This
+> demo runs both sides locally.
 
 ## Use it for real
 
 This package is a *demonstration* — it settles no real money. To wire the
-tamper-evidence check into your own agent, install the Kit:
+verify-before-act check into your own agent, install the Kit:
 
 ```bash
 npm i @payperbyte/sdk
 ```
 
-```ts
-import { verifyPayload, HashMismatchError } from "@payperbyte/sdk";
+When you pay a gateway feed, the response carries an `X-BYTE-Attestation`
+header. `verifyFromGatewayResponse` runs **both** legs of the check you watched
+above — it recomputes `keccak256(body)` (tamper-evidence) **and** recovers the
+EIP-712 signer, then asserts it equals an attester you pinned out-of-band. A
+forged response can't self-certify, because the header's own `publisher` field
+is attacker-controlled — so the pinned `expectedAttester` is **required**; omit
+it and the call fails closed.
 
-// `expectedHash` is the publisher's on-chain attested keccak256 hash —
-// from the DataStreamed/BroadcastStreamed event or a gateway response.
-try {
-  verifyPayload(receivedBytes, expectedHash); // recomputes keccak256; throws on drift
-  // safe to act — the bytes match what the publisher attested on-chain
-} catch (e) {
-  if (e instanceof HashMismatchError) {
-    // do NOT act — the bytes you received are not what was attested
-  } else throw e;
+```ts
+import { verifyFromGatewayResponse, ARBITRUM_SEPOLIA } from "@payperbyte/sdk";
+
+// Pin the gateway's attester out-of-band — read it ONCE from the agent card:
+//   GET https://x402.payperbyte.io/.well-known/agent.json  ->  .receipt.attester
+const EXPECTED_ATTESTER = "0x…"; // the address from .receipt.attester
+
+const res    = await fetch("https://x402.payperbyte.io/feeds/defi-yields", /* …x402-paid… */);
+const body   = await res.text();                       // the EXACT bytes — don't re-stringify
+const header = res.headers.get("X-BYTE-Attestation");  // the raw JSON receipt header
+
+const verdict = await verifyFromGatewayResponse(
+  body,
+  header,
+  ARBITRUM_SEPOLIA,   // the attestation domain is anchored on Arbitrum (chainId 421614)
+  EXPECTED_ATTESTER,  // REQUIRED — without it the verdict fails closed
+);
+
+if (verdict.verified) {
+  // safe to act — bytes hash-match AND the signature recovers to your pinned attester
+} else {
+  // do NOT act — verdict.reason says why (hash mismatch / wrong signer / missing header)
 }
 ```
 
-`verifyPayload` is the **tamper-evidence leg**: it proves your bytes match the
-publisher's on-chain EIP-712 attestation (which itself certifies the signer).
-The full hash **and** signer-identity decision — the one you watched ACT/REFUSE
-above — is what the bundled Gate runs end-to-end in the demo.
+`verifyFromGatewayResponse` is the **full hash + signer-identity decision** (the
+SDK decision; recovery is under the net-pinned domain, so the receipt's wire
+domain can't fork it). The demo above wraps this same hash+signer check with
+stricter expiry + wire-domain policy — see the note up top. (The lower-level
+`verifyPayload(bytes, expectedHash)` does the hash leg **only**; it does not
+recover or check the signer, so prefer the gateway helper whenever you have the
+response body + the `X-BYTE-Attestation` header.)
 
 > Rails, stated honestly: x402 USDC payments settle on **Base mainnet**; the
 > EIP-712 attestation domain is anchored on **Arbitrum** (the Kit ships
