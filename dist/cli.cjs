@@ -44471,6 +44471,11 @@ Seller (Gate) attester address buyers trust: ${trustedAttester}`));
       "Note: the ACT/REFUSE above matches the shipped @payperbyte/sdk decision\n(verify / verifyFromGatewayResponse: hash + signer under the net-pinned domain +\nconsensus-domain refusal \u2014 scenario E) on every leg EXCEPT expiry: this demo REFUSEs an\nexpired receipt, while the SDK treats `expired` as advisory (verdict.expired) for the\ncaller to gate on. Integrate against the SDK README.\n"
     )
   );
+  console.log(
+    dim(
+      "Live feeds (x402, USDC on Base): https://x402.payperbyte.io/feeds\nDocs & packages (free, MIT): https://payperbyte.io\nAgent starter kit ($39, optional \u2014 the packages stay free): https://payperbyte.gumroad.com/l/pvykda\n"
+    )
+  );
   handler.stop();
   binHandler.stop();
   up.close();
